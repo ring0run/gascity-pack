@@ -1,0 +1,11 @@
+#!/usr/bin/env sh
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PACK_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+
+if [ ! -f "$PACK_DIR/dist/index.js" ]; then
+  (cd "$PACK_DIR" && npm run build >/dev/null 2>&1)
+fi
+
+exec node "$PACK_DIR/dist/index.js" "$@"

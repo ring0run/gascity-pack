@@ -1,0 +1,53 @@
+{
+  "name": "ring0-gascity-pack",
+  "version": "0.2.0",
+  "description": "Host an entire Gas City inside an isolated, persistent ring0.run Linux microVM, plus a native pack.toml Exec Session Provider for multi-VM scale-out.",
+  "homepage": "https://ring0.run",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ring0run/gascity-pack.git"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./pack.toml": "./pack.toml"
+  },
+  "files": [
+    "dist",
+    "scripts",
+    "pack.toml",
+    "AGENTS.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  },
+  "keywords": [
+    "ring0",
+    "gascity",
+    "microvm",
+    "sandbox",
+    "multi-agent",
+    "exec-session-provider",
+    "typescript"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  }
+}

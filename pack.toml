@@ -1,0 +1,8 @@
+[pack]
+name = "ring0"
+schema = 2
+version = "0.2.0"
+
+[runtimes.ring0]
+command = "scripts/gc-runtime-ring0"
+protocol = 0
