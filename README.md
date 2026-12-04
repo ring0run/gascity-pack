@@ -115,7 +115,6 @@ protocol = 0
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `RING0_API_KEY` | *(required)* | Bearer API key (`ring0_...`) |
-| `RING0_API_URL` | `https://api.ring0.run` | Optional Control Plane API override |
 | `RING0_GC_SIZE` | `small` | MicroVM size tier for each session (`micro`, `small`, `default`, `large`, `xlarge`) |
 | `RING0_GC_IDLE_HIBERNATE_SECS` | `900` | Idle auto-hibernate timeout in seconds (`0` disables) |
 | `RING0_GC_STOP_MODE` | `destroy` | Action on `stop`: `destroy` (DELETE) or `hibernate` (live RAM+disk sleep) |
