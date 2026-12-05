@@ -138,10 +138,9 @@ The script runs with Gas City's environment (for a supervisor-run city, the supe
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `RING0_API_KEY` | *(required)* | Bearer API key (`ring0_...`) |
-| `RING0_API_URL` | `https://api.ring0.run` | API base URL |
 | `RING0_GC_SIZE` | `small` | MicroVM size tier for each session (`micro`, `small`, `default`, `large`, `xlarge`) |
 | `RING0_GC_IDLE_HIBERNATE_SECS` | `900` | Idle auto-hibernate timeout in seconds (`0` disables) |
-| `RING0_GC_HARD_TTL_SECS` | `0` | Hard lifetime in seconds counted from creation, after which the platform stops (not hibernates) the session microVM (`0` disables) |
+| `RING0_GC_HARD_TTL_SECS` | `0` | Longest continuous run in seconds, counted from creation or the last wake, after which the platform stops (not hibernates) the session microVM; time spent hibernated does not count (`0` disables) |
 | `RING0_GC_STOP_MODE` | `destroy` | Action on `stop`: `destroy` (DELETE) or `hibernate` (live RAM+disk sleep) |
 | `RING0_GC_PREFIX` | `gc-` | Deterministic prefix prepended to sanitized session microVM names |
 

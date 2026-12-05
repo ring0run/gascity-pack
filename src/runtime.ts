@@ -12,7 +12,7 @@ import {
   type ExecResponse,
   type Sandbox,
   type SandboxSize,
-} from "./vendor-ring0-sdk.js";
+} from "@ring0/sdk";
 
 const META_DIR = "/run/ring0/gc-meta";
 /** Start-config env keys that identify a session incarnation to Gas City. */
@@ -65,9 +65,8 @@ function loadConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
     apiKey: String(env.RING0_API_KEY || ""),
     size,
     idleHibernateSecs: parseNonNegativeInt(env.RING0_GC_IDLE_HIBERNATE_SECS, 900),
-    // 0 disables the hard TTL. Left unset, the API applies 24 h counted from creation and
-    // then stops the sandbox outright, which kills a long-lived session and every later
-    // wake of a hibernated one.
+    // 0 disables the hard TTL. Left unset, the API stops (not hibernates) a sandbox that has
+    // run for 24 h without hibernating, which kills a long-lived session.
     hardTtlSecs: parseNonNegativeInt(env.RING0_GC_HARD_TTL_SECS, 0),
     stopMode:
       String(env.RING0_GC_STOP_MODE || "destroy").trim().toLowerCase() === "hibernate"

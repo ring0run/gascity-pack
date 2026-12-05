@@ -28,7 +28,7 @@ import {
   type SandboxSize,
   type WakeReason,
   type WakeResponse,
-} from "./vendor-ring0-sdk.js";
+} from "@ring0/sdk";
 import { runGasCityRuntime } from "./runtime.js";
 
 export { runGasCityRuntime } from "./runtime.js";

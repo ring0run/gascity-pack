@@ -1,6 +1,6 @@
 {
   "name": "ring0-gascity-pack",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Host an entire Gas City inside an isolated, persistent ring0.run Linux microVM, plus a native pack.toml Exec Session Provider for multi-VM scale-out.",
   "homepage": "https://ring0.run",
   "repository": {
@@ -32,6 +32,9 @@
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "build": "tsc -p tsconfig.json",
     "test": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js"
+  },
+  "dependencies": {
+    "@ring0/sdk": "^0.2.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
