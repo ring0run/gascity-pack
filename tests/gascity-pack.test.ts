@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -20,6 +21,11 @@ const PACK_ROOT =
     : path.resolve(__dirname, "..");
 const RUNTIME_SCRIPT = path.join(PACK_ROOT, "scripts", "gc-runtime-ring0");
 const VALID_KEY = "ring0_gascity_test_key";
+const GUEST_STOCK_DIRS = new Set(["/", "/root", "/tmp"]);
+/** Newest `#{window_activity}` the mock's tmux reports; deliberately unrelated to the sandbox's state-change time. */
+const PANE_ACTIVITY_UNIX = 1796453000;
+/** Larger than any OS pipe buffer, so output still in flight when the process exits is lost. */
+const BIG_OUTPUT_BYTES = 1024 * 1024;
 
 interface ProviderRunResult {
   code: number | null;
@@ -34,11 +40,12 @@ function runProvider(
     stdin?: string;
     env?: Record<string, string>;
     onSpawn?: (child: ChildProcess) => void;
+    script?: string;
   } = {},
 ): Promise<ProviderRunResult> {
-  const { stdin = "", env = {}, onSpawn } = options;
+  const { stdin = "", env = {}, onSpawn, script = RUNTIME_SCRIPT } = options;
   return new Promise((resolve, reject) => {
-    const child = spawn(RUNTIME_SCRIPT, args, {
+    const child = spawn(script, args, {
       env: {
         ...process.env,
         ...env,
@@ -85,6 +92,8 @@ interface MockApi {
   sandboxes: Map<string, Record<string, any>>;
   files: Map<string, string>;
   paneLogs: Map<string, string[]>;
+  /** State the list endpoint reports for a sandbox, standing in for a transition the list has not caught up with. */
+  listedState: Map<string, string>;
   setOnRollbackStartReady(fn: ((id: string) => void) | null): void;
 }
 
@@ -97,6 +106,7 @@ function startMockApi(): Promise<MockApi> {
   const requests: MockRequest[] = [];
   let sbxSeq = 1;
   let onRollbackStartReady: ((id: string) => void) | null = null;
+  const listedState = new Map<string, string>();
 
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -122,12 +132,30 @@ function startMockApi(): Promise<MockApi> {
       }
 
       if (method === "GET" && pathname === "/api/v1/sandboxes") {
-        send(200, Array.from(sandboxes.values()));
+        send(
+          200,
+          Array.from(sandboxes.values()).map((s) =>
+            listedState.has(s.id) ? { ...s, state: listedState.get(s.id) } : s,
+          ),
+        );
         return;
       }
 
       if (method === "POST" && pathname === "/api/v1/sandboxes") {
+        if (String(body.name).includes("no-capacity")) {
+          send(429, {
+            error: "resource_exhausted",
+            message: "no compute node currently has capacity for 1 vCPU / 2048 MiB RAM",
+          });
+          return;
+        }
         const id = `sbx-gc-${sbxSeq++}`;
+        // A create that the server completes after the caller was signaled: the sandbox
+        // exists from the moment the request arrives, the response comes 500 ms later.
+        const slowCreate = String(body.name).includes("slow-create");
+        if (slowCreate && typeof onRollbackStartReady === "function") {
+          onRollbackStartReady(id);
+        }
         const sbx = {
           id,
           name: body.name ?? id,
@@ -151,6 +179,14 @@ function startMockApi(): Promise<MockApi> {
         tmuxSessions.set(id, new Set());
         paneLogs.set(id, ["booted ring0 microVM", "agent ready"]);
         aliveProcesses.set(id, new Set(["claude", "node"]));
+        if (slowCreate) {
+          setTimeout(() => {
+            if (!res.writableEnded) {
+              send(201, sbx);
+            }
+          }, 500);
+          return;
+        }
         send(201, sbx);
         return;
       }
@@ -202,6 +238,13 @@ function startMockApi(): Promise<MockApi> {
         }
 
         if (method === "POST" && rest === "hibernate") {
+          if (sbx.state !== "running") {
+            send(409, {
+              error: "failed_precondition",
+              message: `cannot hibernate sandbox '${id}' in state ${sbx.state}`,
+            });
+            return;
+          }
           sbx.state = "hibernated";
           send(200, {
             sandbox: sbx,
@@ -244,7 +287,9 @@ function startMockApi(): Promise<MockApi> {
           const filePath = parsedUrl.searchParams.get("path") ?? "";
           const key = `${id}:${filePath}`;
           if (!files.has(key)) {
-            send(404, { error: "not_found", message: `file not found: ${filePath}` });
+            // The live API answers a read of a missing guest file with a bare 502, not a 404.
+            res.writeHead(502, { "Content-Type": "text/plain" });
+            res.end("error code: 502");
             return;
           }
           const content = files.get(key)!;
@@ -258,8 +303,24 @@ function startMockApi(): Promise<MockApi> {
           return;
         }
 
+        if (sbx.state !== "running" && (rest === "commands" || rest === "files")) {
+          send(409, {
+            error: "failed_precondition",
+            message: `sandbox '${id}' is not running (state: ${sbx.state})`,
+          });
+          return;
+        }
+
         if (method === "POST" && rest === "commands") {
           const cmd = String(body.cmd ?? "");
+
+          // The live API answers an exec whose cwd does not exist in the guest with a
+          // bare 502; a fresh microVM only has its stock directories.
+          if (typeof body.cwd === "string" && !GUEST_STOCK_DIRS.has(body.cwd)) {
+            res.writeHead(502, { "Content-Type": "text/plain" });
+            res.end("error code: 502");
+            return;
+          }
 
           if (sbx.name === "gc-rollback-target" && cmd.includes("tmux new-session")) {
             if (typeof onRollbackStartReady === "function") {
@@ -280,6 +341,14 @@ function startMockApi(): Promise<MockApi> {
           }
 
           if (cmd.includes("tmux new-session -d -s main")) {
+            if (tmuxSessions.get(id)?.has("main")) {
+              // `tmux has-session || { ... }`: nothing after has-session runs.
+              send(200, { exit_code: 0, stdout: "", stderr: "", duration_ms: 3, truncated: false });
+              return;
+            }
+            for (const m of cmd.matchAll(/printf '%s' '([^']*)' > '(\/run\/ring0\/gc-meta\/[^']+)'/g)) {
+              files.set(`${id}:${m[2]}`, m[1]);
+            }
             tmuxSessions.get(id)?.add("main");
             send(200, { exit_code: 0, stdout: "", stderr: "", duration_ms: 14, truncated: false });
             return;
@@ -346,12 +415,48 @@ function startMockApi(): Promise<MockApi> {
             return;
           }
 
+          if (cmd === "tmux list-windows -t main -F '#{window_activity}'") {
+            const exists = tmuxSessions.get(id)?.has("main");
+            send(200, {
+              exit_code: exists ? 0 : 1,
+              stdout: exists ? `${PANE_ACTIVITY_UNIX - 60}\n${PANE_ACTIVITY_UNIX}\n` : "",
+              stderr: exists ? "" : "can't find session: main\n",
+              duration_ms: 5,
+              truncated: false,
+            });
+            return;
+          }
+
+          const readMeta = cmd.match(/^if \[ -f '([^']+)' \]; then base64 -w 0 '[^']+'; fi$/);
+          if (readMeta) {
+            const stored = files.get(`${id}:${readMeta[1]}`);
+            send(200, {
+              exit_code: 0,
+              stdout: stored === undefined ? "" : Buffer.from(stored, "utf8").toString("base64"),
+              stderr: "",
+              duration_ms: 4,
+              truncated: false,
+            });
+            return;
+          }
+
           if (cmd.startsWith("rm -f '")) {
             const pathMatch = cmd.match(/^rm -f '([^']+)'$/);
             if (pathMatch) {
               files.delete(`${id}:${pathMatch[1]}`);
             }
             send(200, { exit_code: 0, stdout: "", stderr: "", duration_ms: 4, truncated: false });
+            return;
+          }
+
+          if (cmd === "BIG_OUTPUT") {
+            send(200, {
+              exit_code: 3,
+              stdout: "a".repeat(BIG_OUTPUT_BYTES),
+              stderr: "tail-of-stderr\n",
+              duration_ms: 12,
+              truncated: false,
+            });
             return;
           }
 
@@ -391,6 +496,7 @@ function startMockApi(): Promise<MockApi> {
         sandboxes,
         files,
         paneLogs,
+        listedState,
         setOnRollbackStartReady(fn) {
           onRollbackStartReady = fn;
         },
@@ -456,11 +562,25 @@ describe("ring0-gascity-pack", () => {
     assert.equal(city.alwaysOn, false);
     assert.equal(city.defaultProvider, "claude");
     assert.deepEqual(city.rigs, ["https://github.com/acme/api", "https://github.com/acme/web"]);
-    assert.equal(city.dashboardUrl, `${city.sandbox.preview_base_url}/8372/`);
+    // The production edge routes previews by subdomain; the path form in the API's
+    // preview_base_url answers 404 there.
+    assert.equal(city.dashboardUrl, `https://${city.sandbox.id}-8372.on.ring0.run/`);
     assert.equal(
       city.extmsgInboundUrl,
-      `${city.sandbox.preview_base_url}/8372/v0/city/acme-city/extmsg/inbound`,
+      `https://${city.sandbox.id}-8372.on.ring0.run/v0/city/acme-city/extmsg/inbound`,
     );
+    const localEdgeCity = await bootCity({
+      apiUrl: mock.baseUrl,
+      apiKey: VALID_KEY,
+      edgeUrl: "http://127.0.0.1:8090/",
+      cityName: "local-edge",
+    });
+    assert.equal(
+      localEdgeCity.dashboardUrl,
+      `http://127.0.0.1:8090/s/${localEdgeCity.sandbox.id}/8372/`,
+      "a local or IP edge uses path routing, as the API's own preview URLs do",
+    );
+    await localEdgeCity.destroy();
     assert.equal(city.bootstrapExec?.exit_code, 0);
 
     const wakeHint = await city.setWakeHint("+15m", "standup-check");
@@ -534,7 +654,7 @@ describe("ring0-gascity-pack", () => {
       stdin: JSON.stringify({
         command: "claude --print",
         work_dir: "/workspace/api",
-        env: { GC_AGENT: "coder-1" },
+        env: { GC_AGENT: "coder-1", GC_CONTROLLER_TOKEN: "" },
       }),
     });
     assert.equal(started.code, 0, `start failed: ${started.stderr}`);
@@ -543,12 +663,34 @@ describe("ring0-gascity-pack", () => {
     );
     assert.ok(runtimeCreateReq, "expected runtime start to POST /api/v1/sandboxes");
     assert.equal("region" in runtimeCreateReq.body, false);
+    assert.equal(runtimeCreateReq.body.idle_hibernate_secs, 900);
+    assert.deepEqual(
+      runtimeCreateReq.body.env_vars,
+      { GC_AGENT: "coder-1" },
+      "an empty env value means unset: it must not reach the microVM as an empty variable",
+    );
+    assert.equal(
+      runtimeCreateReq.body.hard_ttl_secs,
+      0,
+      "session microVMs must not inherit the API's 24 h hard TTL, which stops (not hibernates) them",
+    );
+    const startExecReq = mock.requests.find(
+      (r) => r.method === "POST" && r.pathname.endsWith("/commands") && String(r.body.cmd).includes("tmux new-session"),
+    );
+    assert.ok(startExecReq, "expected start to exec tmux new-session");
+    assert.equal("cwd" in startExecReq.body, false, "work_dir is a host path: start must not send it as exec cwd");
+    assert.match(String(startExecReq.body.cmd), /^mkdir -p '\/workspace\/api' && .*-c '\/workspace\/api'/);
+    assert.deepEqual(startExecReq.body.env, { GC_AGENT: "coder-1" });
 
     const started2 = await runProvider(["start", "other--reviewer-1"], {
-      env: baseEnv,
+      env: { ...baseEnv, RING0_GC_HARD_TTL_SECS: "3600" },
       stdin: JSON.stringify({ command: "codex" }),
     });
     assert.equal(started2.code, 0, `start2 failed: ${started2.stderr}`);
+    const ttlCreateReq = mock.requests.find(
+      (r) => r.method === "POST" && r.pathname === "/api/v1/sandboxes" && r.body.name === "gc-other--reviewer-1",
+    );
+    assert.equal(ttlCreateReq?.body.hard_ttl_secs, 3600, "RING0_GC_HARD_TTL_SECS sets the hard TTL");
 
     const runningCheck = await runProvider(["is-running", "city--coder-1"], { env: baseEnv });
     assert.equal(runningCheck.stdout.trim(), "true");
@@ -565,6 +707,10 @@ describe("ring0-gascity-pack", () => {
     });
     assert.equal(aliveNo.stdout.trim(), "false");
 
+    const aliveNoNames = await runProvider(["process-alive", "city--coder-1"], { env: baseEnv, stdin: "" });
+    assert.equal(aliveNoNames.code, 0);
+    assert.equal(aliveNoNames.stdout.trim(), "true", "no process names must read alive (RPP-PROCESS-001)");
+
     assert.equal(
       (await runProvider(["set-meta", "city--coder-1", "bead.active"], { env: baseEnv, stdin: "bd-42" })).code,
       0,
@@ -577,10 +723,24 @@ describe("ring0-gascity-pack", () => {
       (await runProvider(["remove-meta", "city--coder-1", "bead.active"], { env: baseEnv })).code,
       0,
     );
+    const unsetMeta = await runProvider(["get-meta", "city--coder-1", "bead.active"], { env: baseEnv });
+    assert.equal(unsetMeta.code, 0, `get-meta of an unset key must exit 0: ${unsetMeta.stderr}`);
+    assert.equal(unsetMeta.stdout, "");
+
+    const prompt = "› ";
     assert.equal(
-      (await runProvider(["get-meta", "city--coder-1", "bead.active"], { env: baseEnv })).stdout,
-      "",
+      (await runProvider(["set-meta", "city--coder-1", "GC_READY_PROMPT_PREFIX"], { env: baseEnv, stdin: prompt })).code,
+      0,
     );
+    assert.equal(
+      (await runProvider(["get-meta", "city--coder-1", "GC_READY_PROMPT_PREFIX"], { env: baseEnv })).stdout,
+      prompt,
+      "get-meta must answer the stored value byte for byte",
+    );
+
+    const missingSessionMeta = await runProvider(["get-meta", "no-such-session", "GC_SESSION_ID"], { env: baseEnv });
+    assert.equal(missingSessionMeta.code, 0);
+    assert.equal(missingSessionMeta.stdout, "");
 
     assert.equal(
       (await runProvider(["nudge", "city--coder-1"], { env: baseEnv, stdin: "check failing tests\n" })).code,
@@ -616,6 +776,15 @@ describe("ring0-gascity-pack", () => {
     assert.equal(execFail.code, 42, "exec must propagate exact non-zero exit_code");
     assert.equal(execFail.stdout, "partial output\nfatal: boom\n");
 
+    const execBig = await runProvider(["exec", "city--coder-1"], { env: baseEnv, stdin: "BIG_OUTPUT" });
+    assert.equal(execBig.code, 3);
+    assert.equal(
+      execBig.stdout.length,
+      BIG_OUTPUT_BYTES + "tail-of-stderr\n".length,
+      "exec must deliver all output before exiting, not just what fits in the pipe buffer",
+    );
+    assert.ok(execBig.stdout.endsWith("tail-of-stderr\n"));
+
     const listAll = await runProvider(["list-running"], { env: baseEnv });
     assert.deepEqual(listAll.stdout.trim().split("\n").sort(), [
       "city--coder-1",
@@ -626,7 +795,15 @@ describe("ring0-gascity-pack", () => {
     assert.equal(listFiltered.stdout.trim(), "city--coder-1");
 
     const activity = await runProvider(["get-last-activity", "city--coder-1"], { env: baseEnv });
-    assert.match(activity.stdout.trim(), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+    assert.equal(activity.code, 0);
+    assert.equal(
+      activity.stdout,
+      `${new Date(PANE_ACTIVITY_UNIX * 1000).toISOString().replace(/\.000Z$/, "Z")}\n`,
+      "last activity is the agent's newest tmux window activity, not the sandbox state change",
+    );
+    const noActivity = await runProvider(["get-last-activity", "no-such-session"], { env: baseEnv });
+    assert.equal(noActivity.code, 0);
+    assert.equal(noActivity.stdout, "", "an unknown session reports no activity (empty = unsupported)");
 
     const attached = await runProvider(["is-attached", "city--coder-1"], { env: baseEnv });
     assert.equal(attached.stdout.trim(), "false");
@@ -643,6 +820,186 @@ describe("ring0-gascity-pack", () => {
     assert.equal((await runProvider(["stop", "city--coder-1"], { env: baseEnv })).code, 0);
     assert.equal((await runProvider(["stop", "city--coder-1"], { env: baseEnv })).code, 0);
     assert.equal((await runProvider(["stop", "other--reviewer-1"], { env: baseEnv })).code, 0);
+  });
+
+  it("5. driving ops are best-effort (exit 0, nothing sent) for missing and hibernated sessions", async () => {
+    const baseEnv = { RING0_API_URL: mock.baseUrl, RING0_API_KEY: VALID_KEY, RING0_GC_PREFIX: "gc-" };
+    const started = await runProvider(["start", "drive-hib"], { env: baseEnv, stdin: "{}" });
+    assert.equal(started.code, 0, started.stderr);
+    const sbx = Array.from(mock.sandboxes.values()).find((s) => s.name === "gc-drive-hib");
+    assert.ok(sbx);
+    sbx.state = "hibernated";
+    const sent = mock.requests.length;
+
+    for (const name of ["drive-hib", "never-started"]) {
+      for (const [op, ...args] of [["nudge"], ["send-keys", "Enter"], ["interrupt"], ["clear-scrollback"]]) {
+        const res = await runProvider([op, name, ...args], { env: baseEnv, stdin: op === "nudge" ? "hello" : "" });
+        assert.equal(res.code, 0, `${op} ${name} must be best-effort: ${res.stderr}`);
+      }
+      const meta = await runProvider(["get-meta", name, "GC_SESSION_ID"], { env: baseEnv });
+      assert.equal(meta.code, 0, `get-meta ${name} must print nothing and exit 0: ${meta.stderr}`);
+      assert.equal(meta.stdout, "");
+    }
+    assert.equal(
+      mock.requests.slice(sent).some((r) => r.pathname.endsWith("/commands") || r.pathname.endsWith("/wake")),
+      false,
+      "driving ops must not exec into or wake a stopped session",
+    );
+    assert.equal((await runProvider(["stop", "drive-hib"], { env: baseEnv })).code, 0);
+  });
+
+  it("6. stop in hibernate mode is idempotent and never fails on a sandbox that cannot be hibernated", async () => {
+    const env = {
+      RING0_API_URL: mock.baseUrl,
+      RING0_API_KEY: VALID_KEY,
+      RING0_GC_PREFIX: "gc-",
+      RING0_GC_STOP_MODE: "hibernate",
+    };
+    const byName = (name: string) => Array.from(mock.sandboxes.values()).find((s) => s.name === name);
+
+    // A hibernation finished (for example one Gas City canceled at its stop deadline) while
+    // the listing still reports the sandbox running.
+    assert.equal((await runProvider(["start", "stop-stale"], { env, stdin: "{}" })).code, 0);
+    const stale = byName("gc-stop-stale");
+    assert.ok(stale);
+    stale.state = "hibernated";
+    mock.listedState.set(stale.id, "running");
+    const staleRunning = await runProvider(["is-running", "stop-stale"], { env });
+    assert.equal(staleRunning.code, 0, `is-running must answer, not fail, while the listing trails: ${staleRunning.stderr}`);
+    assert.equal(staleRunning.stdout, "false\n");
+    const staleAlive = await runProvider(["process-alive", "stop-stale"], { env, stdin: "claude\n" });
+    assert.equal(staleAlive.code, 0, staleAlive.stderr);
+    assert.equal(staleAlive.stdout, "false\n");
+    const again = await runProvider(["stop", "stop-stale"], { env });
+    mock.listedState.delete(stale.id);
+    assert.equal(again.code, 0, `a repeated stop must succeed: ${again.stderr}`);
+    assert.equal(stale.state, "hibernated", "an already hibernated session is kept");
+
+    // A sandbox the platform stopped (hard TTL) holds nothing to keep and cannot be hibernated.
+    assert.equal((await runProvider(["start", "stop-dead"], { env, stdin: "{}" })).code, 0);
+    const dead = byName("gc-stop-dead");
+    assert.ok(dead);
+    dead.state = "stopped";
+    const stopDead = await runProvider(["stop", "stop-dead"], { env });
+    assert.equal(stopDead.code, 0, `stop of a stopped sandbox must succeed: ${stopDead.stderr}`);
+    assert.equal(mock.sandboxes.has(dead.id), false, "a sandbox that cannot be woken is destroyed");
+
+    assert.equal((await runProvider(["stop", "stop-stale"], { env: { ...env, RING0_GC_STOP_MODE: "destroy" } })).code, 0);
+  });
+
+  it("7. start exits 75 (EX_TEMPFAIL) when the platform has no capacity", async () => {
+    const env = { RING0_API_URL: mock.baseUrl, RING0_API_KEY: VALID_KEY, RING0_GC_PREFIX: "gc-" };
+    const res = await runProvider(["start", "no-capacity"], { env, stdin: "{}" });
+    assert.equal(res.code, 75, `capacity exhaustion is a retryable start failure: ${res.stderr}`);
+    assert.match(res.stderr, /no compute node currently has capacity/);
+    assert.equal(
+      Array.from(mock.sandboxes.values()).some((s) => s.name === "gc-no-capacity"),
+      false,
+    );
+  });
+
+  it("8. scripts/gc-runtime-ring0 runs the op when the pack is reached through a symlink", async () => {
+    // pnpm node_modules, npm link, and macOS /tmp (-> /private/tmp) all put a symlink in
+    // the path Gas City execs. The provider must not silently skip the op there.
+    const linkDir = fs.mkdtempSync(path.join(os.tmpdir(), "gc-pack-link-"));
+    const linkedPack = path.join(linkDir, "ring0-gascity-pack");
+    fs.symlinkSync(PACK_ROOT, linkedPack);
+    try {
+      const res = await runProvider(["is-running", "never-started"], {
+        env: { RING0_API_URL: mock.baseUrl, RING0_API_KEY: VALID_KEY, RING0_GC_PREFIX: "gc-" },
+        script: path.join(linkedPack, "scripts", "gc-runtime-ring0"),
+      });
+      assert.equal(res.code, 0, res.stderr);
+      assert.equal(res.stdout, "false\n", "is-running through a symlinked pack path must answer");
+    } finally {
+      fs.rmSync(linkDir, { recursive: true, force: true });
+    }
+  });
+
+  it("9. start refuses an already-running session but resumes a hibernated one", async () => {
+    const env = { RING0_API_URL: mock.baseUrl, RING0_API_KEY: VALID_KEY, RING0_GC_PREFIX: "gc-" };
+    const cfg = JSON.stringify({ command: "sleep 300" });
+    assert.equal((await runProvider(["start", "twice"], { env, stdin: cfg })).code, 0);
+
+    const second = await runProvider(["start", "twice"], { env, stdin: cfg });
+    assert.equal(second.code, 1, "a second start must fail so gc never double-launches (RPP-LIFECYCLE-002)");
+    assert.match(second.stderr, /already running/, "gc reads 'already running' as the name being taken");
+
+    // RING0_GC_STOP_MODE=hibernate keeps the agent's tmux session in RAM: the next start wakes
+    // the sandbox and resumes it instead of failing.
+    const hibEnv = { ...env, RING0_GC_STOP_MODE: "hibernate" };
+    assert.equal((await runProvider(["stop", "twice"], { env: hibEnv })).code, 0);
+    assert.equal((await runProvider(["is-running", "twice"], { env: hibEnv })).stdout, "false\n");
+    const resumed = await runProvider(["start", "twice"], { env: hibEnv, stdin: cfg });
+    assert.equal(resumed.code, 0, `start must resume a hibernated session: ${resumed.stderr}`);
+    assert.equal((await runProvider(["is-running", "twice"], { env })).stdout, "true\n");
+
+    assert.equal((await runProvider(["stop", "twice"], { env })).code, 0);
+  });
+
+  it("10. scripts/gc-runtime-ring0 fails with an actionable error when dist/ cannot be built", async () => {
+    // A Git checkout of the pack (what `gc import add <repo url>` clones) has no dist/ and no
+    // node_modules, so the fallback build cannot run.
+    const bare = fs.mkdtempSync(path.join(os.tmpdir(), "gc-pack-bare-"));
+    try {
+      fs.mkdirSync(path.join(bare, "scripts"));
+      fs.copyFileSync(RUNTIME_SCRIPT, path.join(bare, "scripts", "gc-runtime-ring0"));
+      fs.chmodSync(path.join(bare, "scripts", "gc-runtime-ring0"), 0o755);
+      fs.writeFileSync(
+        path.join(bare, "package.json"),
+        JSON.stringify({ name: "bare", private: true, scripts: { build: "exit 1" } }),
+      );
+      const res = await runProvider(["protocol"], { script: path.join(bare, "scripts", "gc-runtime-ring0") });
+      assert.equal(res.code, 1, "a provider that cannot run must fail, not exit 2 (unknown op) or 127");
+      assert.match(res.stderr, /dist\/index\.js is missing.*npm install && npm run build/);
+    } finally {
+      fs.rmSync(bare, { recursive: true, force: true });
+    }
+  });
+
+  it("11. stop destroys every sandbox carrying the session's name", async () => {
+    // The API accepts duplicate names, and two concurrent starts of one session (observed
+    // live) each create a sandbox. stop must not leave one running behind.
+    const env = { RING0_API_URL: mock.baseUrl, RING0_API_KEY: VALID_KEY, RING0_GC_PREFIX: "gc-" };
+    for (const id of ["sbx-dup-a", "sbx-dup-b"]) {
+      mock.sandboxes.set(id, { id, name: "gc-dup", size: "micro", state: "running", last_state_change_unix: 1 });
+    }
+    const stopped = await runProvider(["stop", "dup"], { env });
+    assert.equal(stopped.code, 0, stopped.stderr);
+    assert.equal(mock.sandboxes.has("sbx-dup-a") || mock.sandboxes.has("sbx-dup-b"), false, "no duplicate may survive stop");
+    assert.equal((await runProvider(["is-running", "dup"], { env })).stdout, "false\n");
+  });
+
+  it("12. start seeds the session identity that get-meta answers, and resume keeps it", async () => {
+    // Gas City reads GC_SESSION_ID / GC_INSTANCE_TOKEN / GC_RUNTIME_EPOCH with get-meta to
+    // tell whose box a running session is; empty answers read as another session's box,
+    // and Gas City 1.5.1 then rolls back every pending create it finds alive.
+    const env = { RING0_API_URL: mock.baseUrl, RING0_API_KEY: VALID_KEY, RING0_GC_PREFIX: "gc-" };
+    const identity = { GC_SESSION_ID: "mc-seed", GC_INSTANCE_TOKEN: "tok-1", GC_RUNTIME_EPOCH: "3" };
+    const started = await runProvider(["start", "seeded"], {
+      env,
+      stdin: JSON.stringify({ command: "sleep 300", env: { GC_AGENT: "a", ...identity } }),
+    });
+    assert.equal(started.code, 0, started.stderr);
+    for (const [key, value] of Object.entries(identity)) {
+      const got = await runProvider(["get-meta", "seeded", key], { env });
+      assert.equal(got.stdout, value, `get-meta ${key} must answer the identity the session started with`);
+    }
+    assert.equal((await runProvider(["get-meta", "seeded", "GC_AGENT"], { env })).stdout, "", "only identity keys are seeded");
+
+    const hibEnv = { ...env, RING0_GC_STOP_MODE: "hibernate" };
+    assert.equal((await runProvider(["stop", "seeded"], { env: hibEnv })).code, 0);
+    const resumed = await runProvider(["start", "seeded"], {
+      env: hibEnv,
+      stdin: JSON.stringify({ command: "sleep 300", env: { ...identity, GC_INSTANCE_TOKEN: "tok-2" } }),
+    });
+    assert.equal(resumed.code, 0, resumed.stderr);
+    assert.equal(
+      (await runProvider(["get-meta", "seeded", "GC_INSTANCE_TOKEN"], { env })).stdout,
+      "tok-1",
+      "a resumed tmux session is still the first incarnation",
+    );
+    assert.equal((await runProvider(["stop", "seeded"], { env })).code, 0);
   });
 
   it("4. scripts/gc-runtime-ring0 rolls back newly created microVM on SIGTERM mid-start", async () => {
@@ -676,6 +1033,29 @@ describe("ring0-gascity-pack", () => {
       mock.sandboxes.has(createdId),
       false,
       "SIGTERM mid-start must destroy the created microVM",
+    );
+
+    // SIGTERM while the create request itself is still in flight.
+    let inFlightId: string | null = null;
+    let child2: ChildProcess | null = null;
+    mock.setOnRollbackStartReady((id) => {
+      inFlightId = id;
+      child2?.kill("SIGTERM");
+    });
+    const result2 = await runProvider(["start", "slow-create"], {
+      env: baseEnv,
+      stdin: JSON.stringify({ command: "claude" }),
+      onSpawn(child) {
+        child2 = child;
+      },
+    });
+    mock.setOnRollbackStartReady(null);
+    assert.ok(inFlightId, "expected the create request to reach the API before SIGTERM");
+    assert.equal(result2.code, 143);
+    assert.equal(
+      mock.sandboxes.has(inFlightId),
+      false,
+      "a sandbox whose create was in flight at SIGTERM must be destroyed, not leaked",
     );
   });
 });
