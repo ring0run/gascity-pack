@@ -13,6 +13,8 @@
  *   See pack.toml and scripts/gc-runtime-ring0 for Gas City's Exec Session Provider (protocol = 0).
  */
 
+import fs from "node:fs";
+import { isIP } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -154,11 +156,28 @@ function sanitizeSlug(name: string | undefined, fallback = "my-city"): string {
   return clean || fallback;
 }
 
-function resolvePreviewBase(client: Ring0Client, sandbox: Sandbox): string {
-  if (sandbox && typeof sandbox.preview_base_url === "string" && sandbox.preview_base_url.trim()) {
-    return sandbox.preview_base_url.trim().replace(/\/+$/, "");
+function isLocalOrIpHost(hostname: string): boolean {
+  const bare = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return bare === "localhost" || isIP(bare) !== 0;
+}
+
+/**
+ * Base URL of one sandbox port on the preview edge, built the way the API builds the URLs
+ * it hands out: `https://<sandbox-id>-<port>.<edge host>` on a named edge host, and the
+ * `/s/<sandbox-id>/<port>` path form only on a local or IP edge. The sandbox's
+ * `preview_base_url` is always in the path form, which the production edge answers with 404.
+ */
+function previewPortBase(client: Ring0Client, sandboxId: string, port: number): string {
+  const edge = client.edgeUrl.trim().replace(/\/+$/, "");
+  try {
+    const parsed = new URL(edge);
+    if (!isLocalOrIpHost(parsed.hostname)) {
+      return `${parsed.protocol}//${sandboxId}-${port}.${parsed.host}`;
+    }
+  } catch {
+    // Not a parseable URL: fall through to the path form, as the API does.
   }
-  return `${client.edgeUrl}/s/${encodeURIComponent(sandbox.id)}`;
+  return `${edge}/s/${encodeURIComponent(sandboxId)}/${port}`;
 }
 
 function buildCityUrls(
@@ -167,10 +186,10 @@ function buildCityUrls(
   slug: string,
   supervisorPort: number,
 ): { dashboardUrl: string; extmsgInboundUrl: string } {
-  const previewBase = resolvePreviewBase(client, sandbox);
+  const portBase = previewPortBase(client, sandbox.id, supervisorPort);
   return {
-    dashboardUrl: `${previewBase}/${supervisorPort}/`,
-    extmsgInboundUrl: `${previewBase}/${supervisorPort}/v0/city/${slug}/extmsg/inbound`,
+    dashboardUrl: `${portBase}/`,
+    extmsgInboundUrl: `${portBase}/v0/city/${slug}/extmsg/inbound`,
   };
 }
 
@@ -473,19 +492,45 @@ export async function bootCity(options: BootCityOptions = {}): Promise<CityHandl
 }
 
 // Direct CLI entrypoint for `scripts/gc-runtime-ring0` (invoked as `node dist/index.js <op> ...`).
+// Node resolves symlinks in the main module's URL but leaves argv[1] as given, so both sides
+// are compared as real paths: otherwise a pack reached through a symlink (pnpm node_modules,
+// npm link, macOS /tmp) would skip every operation and exit 0 with no output.
+function realPathOrResolved(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 const isMainModule =
   typeof process !== "undefined" &&
   typeof process.argv[1] === "string" &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  realPathOrResolved(process.argv[1]) === realPathOrResolved(fileURLToPath(import.meta.url));
+
+// Writes to a pipe are asynchronous in Node, and process.exit() drops whatever is still
+// queued: exec, peek, or get-meta output beyond one pipe buffer (64 KiB) was cut off with
+// exit 0. A write callback runs only after every earlier write on that stream is flushed.
+function exitAfterFlush(code: number): void {
+  let pending = 2;
+  const done = () => {
+    pending -= 1;
+    if (pending === 0) {
+      process.exit(code);
+    }
+  };
+  process.stdout.write("", done);
+  process.stderr.write("", done);
+}
 
 if (isMainModule) {
   runGasCityRuntime(process.argv.slice(2))
     .then((code) => {
-      process.exit(typeof code === "number" ? code : 0);
+      exitAfterFlush(typeof code === "number" ? code : 0);
     })
     .catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`gc-runtime-ring0: ${msg}\n`);
-      process.exit(1);
+      exitAfterFlush(1);
     });
 }

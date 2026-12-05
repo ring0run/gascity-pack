@@ -15,6 +15,14 @@ import {
 } from "./vendor-ring0-sdk.js";
 
 const META_DIR = "/run/ring0/gc-meta";
+/** Start-config env keys that identify a session incarnation to Gas City. */
+const IDENTITY_META_KEYS = [
+  "GC_SESSION_ID",
+  "GC_INSTANCE_TOKEN",
+  "GC_RUNTIME_EPOCH",
+  "GC_CONTINUATION_EPOCH",
+  "GT_PROCESS_NAMES",
+] as const;
 const TMUX_SESSION = "main";
 const DEFAULT_RUNTIME_API_URL = "https://api.ring0.run";
 
@@ -23,6 +31,7 @@ interface RuntimeConfig {
   apiKey: string;
   size: SandboxSize;
   idleHibernateSecs: number;
+  hardTtlSecs: number;
   stopMode: "destroy" | "hibernate";
   prefix: string;
 }
@@ -56,6 +65,10 @@ function loadConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
     apiKey: String(env.RING0_API_KEY || ""),
     size,
     idleHibernateSecs: parseNonNegativeInt(env.RING0_GC_IDLE_HIBERNATE_SECS, 900),
+    // 0 disables the hard TTL. Left unset, the API applies 24 h counted from creation and
+    // then stops the sandbox outright, which kills a long-lived session and every later
+    // wake of a hibernated one.
+    hardTtlSecs: parseNonNegativeInt(env.RING0_GC_HARD_TTL_SECS, 0),
     stopMode:
       String(env.RING0_GC_STOP_MODE || "destroy").trim().toLowerCase() === "hibernate"
         ? "hibernate"
@@ -146,6 +159,29 @@ async function findSandboxBySession(
   return hibernated ?? matches[0];
 }
 
+/**
+ * The session's sandbox when it is running, else null. Driving ops are best-effort under
+ * the Exec Session Provider contract: a session that does not exist or is stopped
+ * (hibernated) answers exit 0 and is not woken.
+ */
+async function findRunningSandbox(
+  client: Ring0Client,
+  config: RuntimeConfig,
+  sessionName: string,
+): Promise<Sandbox | null> {
+  const sandbox = await findSandboxBySession(client, config, sessionName);
+  return sandbox && sandbox.state === "running" ? sandbox : null;
+}
+
+/**
+ * True when the API says the sandbox is gone (404) or not running (409). The sandbox
+ * listing can trail a transition, for example a hibernation that just finished, so an
+ * exec into a sandbox listed as running can still answer 409.
+ */
+function isGoneOrNotRunning(err: unknown): boolean {
+  return err instanceof Ring0Error && (err.status === 404 || err.status === 409);
+}
+
 async function destroySandboxQuiet(client: Ring0Client, sandboxId: string): Promise<void> {
   try {
     await client.destroySandbox(sandboxId);
@@ -201,13 +237,20 @@ async function opStart(
       : typeof cfg.workDir === "string" && cfg.workDir.trim()
         ? cfg.workDir.trim()
         : undefined;
+  // Gas City sends some keys empty on purpose (GC_CONTROLLER_TOKEN among them): an empty
+  // value means the variable must be unset, so it is dropped rather than set to "".
   const env =
     cfg.env && typeof cfg.env === "object" && !Array.isArray(cfg.env)
-      ? (cfg.env as Record<string, string>)
+      ? Object.fromEntries(
+          Object.entries(cfg.env as Record<string, unknown>)
+            .filter(([, value]) => value !== undefined && value !== null && String(value) !== "")
+            .map(([key, value]) => [key, String(value)]),
+        )
       : undefined;
 
   const vmName = vmNameForSession(name, config.prefix);
   let createdSandboxId: string | null = null;
+  let createInFlight: Promise<Sandbox> | null = null;
   let signalReceived = false;
   let rollbackPromise: Promise<void> | null = null;
 
@@ -217,6 +260,15 @@ async function opStart(
       return;
     }
     rollbackPromise = (async () => {
+      // A create request still in flight completes server-side even if this process exits,
+      // so wait for it (inside Gas City's 2 s grace before SIGKILL) and destroy its result.
+      if (!createdSandboxId && createInFlight) {
+        try {
+          createdSandboxId = (await createInFlight).id;
+        } catch {
+          // the create failed: nothing to roll back
+        }
+      }
       if (createdSandboxId) {
         try {
           await destroySandboxQuiet(client, createdSandboxId);
@@ -236,21 +288,31 @@ async function opStart(
   try {
     let sandbox = await findSandboxBySession(client, config, name);
     if (sandbox && sandbox.state === "hibernated") {
+      // Resume: a tmux session that survived hibernation in RAM is kept as is.
       const woken = await client.wakeSandbox(sandbox.id, { reason: "clean_hibernate" });
       sandbox = woken?.sandbox ?? sandbox;
-    } else if (sandbox && sandbox.state !== "running") {
+    } else if (sandbox && sandbox.state === "running") {
+      // A live session must not be launched twice (RPP-LIFECYCLE-002). Gas City reads
+      // "already running" on stderr as the name being taken and leaves the box alone.
+      const probe = await execInSandbox(client, sandbox.id, `tmux has-session -t ${TMUX_SESSION}`);
+      if (probe.exit_code === 0) {
+        throw new Error(`session "${name}" already running in sandbox ${sandbox.id}`);
+      }
+    } else if (sandbox) {
       await destroySandboxQuiet(client, sandbox.id);
       sandbox = null;
     }
 
     if (!sandbox) {
-      const created = await client.createSandbox({
+      createInFlight = client.createSandbox({
         name: vmName,
         size: config.size,
         nested_kvm: false,
         idle_hibernate_secs: config.idleHibernateSecs,
+        hard_ttl_secs: config.hardTtlSecs,
         env_vars: env && Object.keys(env).length > 0 ? env : undefined,
       });
+      const created = await createInFlight;
       createdSandboxId = created.id;
       sandbox = created;
 
@@ -260,14 +322,20 @@ async function opStart(
       }
     }
 
-    const startTmuxCmd = workDir
-      ? `mkdir -p ${shellQuote(workDir)} && (tmux has-session -t ${TMUX_SESSION} 2>/dev/null || tmux new-session -d -s ${TMUX_SESSION} -c ${shellQuote(workDir)} ${shellQuote(command)})`
-      : `tmux has-session -t ${TMUX_SESSION} 2>/dev/null || tmux new-session -d -s ${TMUX_SESSION} ${shellQuote(command)}`;
+    // Seed the session identity into the metadata store together with the launch, so
+    // get-meta answers it from the moment is-running does. Gas City reads an empty answer
+    // as a box that belongs to another session. A tmux session that survived hibernation
+    // keeps the identity it was launched with.
+    const seedIdentity = IDENTITY_META_KEYS.filter((key) => env?.[key])
+      .map((key) => `printf '%s' ${shellQuote(env![key])} > ${shellQuote(metaPathForKey(key))} && `)
+      .join("");
+    const launch = `{ mkdir -p ${META_DIR} && ${seedIdentity}tmux new-session -d -s ${TMUX_SESSION}${workDir ? ` -c ${shellQuote(workDir)}` : ""} ${shellQuote(command)}; }`;
+    const startTmuxCmd = `${workDir ? `mkdir -p ${shellQuote(workDir)} && ` : ""}(tmux has-session -t ${TMUX_SESSION} 2>/dev/null || ${launch})`;
 
-    const execRes = await execInSandbox(client, sandbox.id, startTmuxCmd, {
-      cwd: workDir,
-      env,
-    });
+    // No exec `cwd`: work_dir is an orchestrator-host path that does not exist in a
+    // fresh microVM until the command's own `mkdir -p` creates it, and the API
+    // rejects an exec whose cwd is missing.
+    const execRes = await execInSandbox(client, sandbox.id, startTmuxCmd, { env });
 
     if (signalReceived) {
       if (createdSandboxId) {
@@ -305,22 +373,41 @@ async function opStop(
   sessionName: string | undefined,
 ): Promise<number> {
   const name = requireSessionName("stop", sessionName);
+  if (config.stopMode === "destroy") {
+    // Every sandbox with the session's name: the API accepts duplicate names, so two
+    // concurrent starts of one session leave two sandboxes, and stopping only one would
+    // keep the session running (is-running true) and billing.
+    const vmName = vmNameForSession(name, config.prefix);
+    const matches = (await listSandboxesSafe(client)).filter((s) => s && s.name === vmName);
+    await Promise.all(matches.map((s) => destroySandboxQuiet(client, s.id)));
+    return 0;
+  }
+
   const sandbox = await findSandboxBySession(client, config, name);
   if (!sandbox) {
     return 0;
   }
 
-  if (config.stopMode === "hibernate") {
-    if (sandbox.state !== "hibernated") {
-      try {
-        await client.hibernateSandbox(sandbox.id);
-      } catch (err: unknown) {
-        if (!(err instanceof Ring0Error && err.status === 404)) {
-          throw err;
+  if (sandbox.state === "running") {
+    try {
+      await client.hibernateSandbox(sandbox.id);
+    } catch (err: unknown) {
+      if (err instanceof Ring0Error && err.status === 404) {
+        return 0;
+      }
+      // The listing can trail a transition: a hibernation that already finished (one an
+      // earlier, canceled stop started) answers 409. Stop must stay idempotent.
+      if (err instanceof Ring0Error && err.status === 409) {
+        const latest = await client.getSandbox(sandbox.id);
+        if (latest.state === "hibernated") {
+          return 0;
         }
       }
+      throw err;
     }
-  } else {
+  } else if (sandbox.state !== "hibernated") {
+    // A sandbox that is neither running nor hibernated (stopped by the platform, errored,
+    // still creating) cannot be woken, and start would replace it.
     await destroySandboxQuiet(client, sandbox.id);
   }
   return 0;
@@ -341,7 +428,7 @@ async function opIsRunning(
     const res = await execInSandbox(client, sandbox.id, `tmux has-session -t ${TMUX_SESSION}`);
     process.stdout.write(res && res.exit_code === 0 ? "true\n" : "false\n");
   } catch (err: unknown) {
-    if (err instanceof Ring0Error && err.status === 404) {
+    if (isGoneOrNotRunning(err)) {
       process.stdout.write("false\n");
       return 0;
     }
@@ -362,8 +449,9 @@ async function opProcessAlive(
     .map((line) => line.trim())
     .filter(Boolean);
 
+  // Gas City's contract: no process names to look for reads as alive (RPP-PROCESS-001).
   if (procNames.length === 0) {
-    process.stdout.write("false\n");
+    process.stdout.write("true\n");
     return 0;
   }
 
@@ -381,7 +469,7 @@ async function opProcessAlive(
     const res = await execInSandbox(client, sandbox.id, checks);
     process.stdout.write(res && res.exit_code === 0 ? "true\n" : "false\n");
   } catch (err: unknown) {
-    if (err instanceof Ring0Error && err.status === 404) {
+    if (isGoneOrNotRunning(err)) {
       process.stdout.write("false\n");
       return 0;
     }
@@ -428,9 +516,9 @@ async function opNudge(
 ): Promise<number> {
   const name = requireSessionName("nudge", sessionName);
   const rawMessage = await readStdin();
-  const sandbox = await findSandboxBySession(client, config, name);
+  const sandbox = await findRunningSandbox(client, config, name);
   if (!sandbox) {
-    throw new Error(`session not found: ${name}`);
+    return 0;
   }
 
   const message = rawMessage.replace(/\r?\n$/, "");
@@ -456,9 +544,9 @@ async function opSendKeys(
   keys: string[],
 ): Promise<number> {
   const name = requireSessionName("send-keys", sessionName);
-  const sandbox = await findSandboxBySession(client, config, name);
+  const sandbox = await findRunningSandbox(client, config, name);
   if (!sandbox) {
-    throw new Error(`session not found: ${name}`);
+    return 0;
   }
   if (!keys || keys.length === 0) {
     return 0;
@@ -481,9 +569,9 @@ async function opInterrupt(
   sessionName: string | undefined,
 ): Promise<number> {
   const name = requireSessionName("interrupt", sessionName);
-  const sandbox = await findSandboxBySession(client, config, name);
+  const sandbox = await findRunningSandbox(client, config, name);
   if (!sandbox) {
-    throw new Error(`session not found: ${name}`);
+    return 0;
   }
 
   const res = await execInSandbox(client, sandbox.id, `tmux send-keys -t ${TMUX_SESSION} C-c`);
@@ -502,9 +590,9 @@ async function opClearScrollback(
   sessionName: string | undefined,
 ): Promise<number> {
   const name = requireSessionName("clear-scrollback", sessionName);
-  const sandbox = await findSandboxBySession(client, config, name);
+  const sandbox = await findRunningSandbox(client, config, name);
   if (!sandbox) {
-    throw new Error(`session not found: ${name}`);
+    return 0;
   }
 
   const res = await execInSandbox(
@@ -572,25 +660,26 @@ async function opGetMeta(
   if (!key) {
     throw new Error('operation "get-meta" requires <key>');
   }
-  const sandbox = await findSandboxBySession(client, config, name);
+  // Gas City requires empty output and exit 0 for an unset key and for a session that does
+  // not exist; a stopped (hibernated) session is not woken just to read metadata.
+  const sandbox = await findRunningSandbox(client, config, name);
   if (!sandbox) {
     return 0;
   }
 
-  const filePath = metaPathForKey(key);
-  try {
-    const file = await client.readFile(sandbox.id, filePath);
-    if (file && typeof file.content_utf8 === "string") {
-      process.stdout.write(file.content_utf8);
-    } else if (file && typeof file.content_base64 === "string") {
-      process.stdout.write(Buffer.from(file.content_base64, "base64").toString("utf8"));
-    }
-  } catch (err: unknown) {
-    if (err instanceof Ring0Error && err.status === 404) {
-      return 0;
-    }
-    throw err;
+  // Read through exec rather than the files API: the API answers a missing file with a
+  // bare 502 instead of a 404, which would turn every unset key into a failure.
+  const filePath = shellQuote(metaPathForKey(key));
+  const res = await execInSandbox(
+    client,
+    sandbox.id,
+    `if [ -f ${filePath} ]; then base64 -w 0 ${filePath}; fi`,
+  );
+  if (res.exit_code !== 0) {
+    const detail = (res.stderr || res.stdout || "").trim();
+    throw new Error(`reading metadata key "${key}" failed (exit ${res.exit_code})${detail ? `: ${detail}` : ""}`);
   }
+  process.stdout.write(Buffer.from(res.stdout.trim(), "base64"));
   return 0;
 }
 
@@ -652,16 +741,32 @@ async function opGetLastActivity(
   sessionName: string | undefined,
 ): Promise<number> {
   const name = requireSessionName("get-last-activity", sessionName);
-  const sandbox = await findSandboxBySession(client, config, name);
-  if (
-    sandbox &&
-    typeof sandbox.last_state_change_unix === "number" &&
-    Number.isFinite(sandbox.last_state_change_unix) &&
-    sandbox.last_state_change_unix > 0
-  ) {
-    const iso = new Date(sandbox.last_state_change_unix * 1000)
-      .toISOString()
-      .replace(/\.000Z$/, "Z");
+  // Gas City's idle timeout compares this time against the agent's idle_timeout whether
+  // or not report-activity is declared, so it must be the agent's last output: the newest
+  // tmux #{window_activity} of session main. The sandbox's last state change (its create
+  // or wake time) would make a busy agent read idle. Anything unreadable is empty, which
+  // Gas City reads as "activity unsupported".
+  const sandbox = await findRunningSandbox(client, config, name);
+  if (!sandbox) {
+    return 0;
+  }
+  const res = await execInSandbox(
+    client,
+    sandbox.id,
+    `tmux list-windows -t ${TMUX_SESSION} -F '#{window_activity}'`,
+  );
+  if (res.exit_code !== 0) {
+    return 0;
+  }
+  const newest = Math.max(
+    0,
+    ...res.stdout
+      .split("\n")
+      .map((line) => Number.parseInt(line.trim(), 10))
+      .filter((n) => Number.isFinite(n) && n > 0),
+  );
+  if (newest > 0) {
+    const iso = new Date(newest * 1000).toISOString().replace(/\.000Z$/, "Z");
     process.stdout.write(`${iso}\n`);
   }
   return 0;
@@ -693,7 +798,17 @@ export async function runGasCityRuntime(
 
   switch (op) {
     case "start":
-      return opStart(client, config, arg1);
+      try {
+        return await opStart(client, config, arg1);
+      } catch (err: unknown) {
+        // Exit 75 (EX_TEMPFAIL) tells Gas City the start is retryable and not specific to
+        // this session: the platform is out of capacity (429) or unavailable (503).
+        if (err instanceof Ring0Error && (err.status === 429 || err.status === 503)) {
+          process.stderr.write(`gc-runtime-ring0: ${err.message}\n`);
+          return 75;
+        }
+        throw err;
+      }
     case "stop":
       return opStop(client, config, arg1);
     case "is-running":
