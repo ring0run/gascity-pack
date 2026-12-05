@@ -64,7 +64,7 @@ function loadConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
     apiUrl: String(env.RING0_API_URL || DEFAULT_RUNTIME_API_URL).trim() || DEFAULT_RUNTIME_API_URL,
     apiKey: String(env.RING0_API_KEY || ""),
     size,
-    idleHibernateSecs: parseNonNegativeInt(env.RING0_GC_IDLE_HIBERNATE_SECS, 900),
+    idleHibernateSecs: parseNonNegativeInt(env.RING0_GC_IDLE_HIBERNATE_SECS, 0),
     // 0 disables the hard TTL. Left unset, the API stops (not hibernates) a sandbox that has
     // run for 24 h without hibernating, which kills a long-lived session.
     hardTtlSecs: parseNonNegativeInt(env.RING0_GC_HARD_TTL_SECS, 0),

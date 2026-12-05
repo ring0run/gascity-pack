@@ -168,7 +168,7 @@ function startMockApi(): Promise<MockApi> {
           guest_ip: `198.51.100.${20 + sbxSeq}`,
           ssh_command: `ring0 ssh ${id}`,
           preview_base_url: `https://on.ring0.run/s/${id}`,
-          idle_hibernate_secs: body.idle_hibernate_secs ?? 600,
+          idle_hibernate_secs: body.idle_hibernate_secs ?? 0,
           hard_ttl_secs: body.hard_ttl_secs ?? 86400,
           last_state_change_unix: 1764790200,
           created_at: "2026-12-03T19:30:00Z",
@@ -557,9 +557,9 @@ describe("ring0-gascity-pack", () => {
     assert.equal(city.slug, "acme-city");
     assert.equal(city.supervisorPort, 8372);
     assert.equal(city.sandbox.size, "default");
-    assert.equal(city.sandbox.idle_hibernate_secs, 900);
+    assert.equal(city.sandbox.idle_hibernate_secs, 0);
     assert.equal(city.sandbox.hard_ttl_secs, 0);
-    assert.equal(city.alwaysOn, false);
+    assert.equal(city.alwaysOn, true);
     assert.equal(city.defaultProvider, "claude");
     assert.deepEqual(city.rigs, ["https://github.com/acme/api", "https://github.com/acme/web"]);
     // The production edge routes previews by subdomain; the path form in the API's

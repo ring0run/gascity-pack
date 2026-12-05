@@ -34,7 +34,7 @@ import { runGasCityRuntime } from "./runtime.js";
 export { runGasCityRuntime } from "./runtime.js";
 
 export const DEFAULT_GASCITY_SUPERVISOR_PORT = 8372 as const;
-export const DEFAULT_IDLE_HIBERNATE_SECS = 900 as const;
+export const DEFAULT_IDLE_HIBERNATE_SECS = 0 as const;
 export const WAKE_HINT_PATH = "/root/.ring0/next-wake" as const;
 export const SUPPORTED_PROVIDERS = Object.freeze(["claude", "codex", "gemini"] as const);
 
@@ -353,10 +353,10 @@ export class GasCityRing0Host {
     }
 
     const rigs = Array.isArray(options.rigs) ? [...options.rigs] : [];
-    const alwaysOn = Boolean(options.alwaysOn);
-    const idleHibernateSecs = alwaysOn
+    const idleHibernateSecs = options.alwaysOn
       ? 0
       : (options.idleHibernateSecs ?? DEFAULT_IDLE_HIBERNATE_SECS);
+    const alwaysOn = options.alwaysOn ?? idleHibernateSecs === 0;
     const hardTtlSecs = options.hardTtlSecs ?? 0;
     const supervisorPort = options.supervisorPort ?? DEFAULT_GASCITY_SUPERVISOR_PORT;
 
