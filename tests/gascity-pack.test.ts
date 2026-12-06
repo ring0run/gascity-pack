@@ -517,11 +517,12 @@ describe("ring0-gascity-pack", () => {
   });
 
   it("1. ships a genuine Gas City pack.toml (schema = 2, protocol = 0) and executable scripts/gc-runtime-ring0", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(PACK_ROOT, "package.json"), "utf8")) as { version: string };
     const toml = fs.readFileSync(path.join(PACK_ROOT, "pack.toml"), "utf8");
     assert.match(toml, /\[pack\]/);
     assert.match(toml, /name\s*=\s*"ring0"/);
     assert.match(toml, /schema\s*=\s*2/);
-    assert.match(toml, /version\s*=\s*"0\.2\.0"/);
+    assert.ok(toml.includes(`version = "${pkg.version}"`), `pack.toml version must match package.json (${pkg.version})`);
     assert.match(toml, /\[runtimes\.ring0\]/);
     assert.match(toml, /command\s*=\s*"scripts\/gc-runtime-ring0"/);
     assert.match(toml, /protocol\s*=\s*0/);
