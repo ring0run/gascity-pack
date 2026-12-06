@@ -1,6 +1,6 @@
 {
   "name": "ring0-gascity-pack",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Host an entire Gas City inside an isolated, persistent ring0.run Linux microVM, plus a native pack.toml Exec Session Provider for multi-VM scale-out.",
   "homepage": "https://ring0.run",
   "repository": {
