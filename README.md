@@ -32,9 +32,9 @@ Run an entire **Gas City** (`gc` supervisor on `:8372`, Dolt bead store, repos a
 
 | Tier | Hardware (vCPU / RAM / Disk) | Recommended Use |
 | :--- | :---: | :--- |
-| `small` | 2 vCPU / 4 GiB / 51 GiB | Lightweight city or isolated scale-out session worker |
-| `default` | 4 vCPU / 8 GiB / 51 GiB | Recommended whole-city persistent host |
-| `large` | 8 vCPU / 16 GiB / 111 GiB | Large monorepo builds and heavy multi-rig cities |
+| `small` | 2 vCPU / 4 GiB / 50 GiB | Lightweight city or isolated scale-out session worker |
+| `default` | 4 vCPU / 8 GiB / 80 GiB | Recommended whole-city persistent host |
+| `large` | 8 vCPU / 16 GiB / 160 GiB | Large monorepo builds and heavy multi-rig cities |
 
 Additional tiers (`micro`, `xlarge`) are also available. See [`ring0.run`](https://ring0.run) for full hardware specs and current pricing.
 
