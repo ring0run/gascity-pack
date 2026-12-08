@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 (2026-12-08)
+
+
+### Features
+
+* **skills,docs:** launch ring0run/skills, add syntax highlighting, overhaul deploy guides, and enforce CLI parity in CI (bd06f48)
+
 ## 0.3.0 (2026-12-05)
 
 

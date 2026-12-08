@@ -1,7 +1,7 @@
 [pack]
 name = "ring0"
 schema = 2
-version = "0.3.0" # x-release-please-version
+version = "0.4.0" # x-release-please-version
 
 [runtimes.ring0]
 command = "scripts/gc-runtime-ring0"
