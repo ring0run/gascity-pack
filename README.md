@@ -114,7 +114,7 @@ provider = "ring0"
 [pack]
 name = "ring0"
 schema = 2
-version = "0.3.0"
+version = "0.5.0"
 
 [runtimes.ring0]
 command = "scripts/gc-runtime-ring0"
