@@ -2,6 +2,8 @@
 
 Official [`ring0.run`](https://ring0.run) persistent microVM host helper and [`gastownhall/gascity`](https://github.com/gastownhall/gascity) pack (`pack.toml` + Exec Session Provider). Provision an entire Gas City inside a single isolated Ubuntu microVM, or scale individual Gas City sessions onto dedicated microVMs.
 
+To provision a city, use an API key from a subscribed Ring0 organization.
+
 ## Using with AI Agents
 
 If you are using an AI coding agent with this repository, point it to [`AGENTS.md`](./AGENTS.md) and the live platform reference rather than relying on static README lists:
