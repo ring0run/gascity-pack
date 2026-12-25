@@ -11,7 +11,25 @@ permissions:
   id-token: write
 
 jobs:
+  verify:
+    runs-on: [self-hosted, ring0, small]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Run tests
+        run: npm test
+
   publish:
+    needs: [verify]
+    # npm --provenance (Sigstore) requires a GitHub-hosted runner for the upload step only.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,12 +39,8 @@ jobs:
           registry-url: "https://registry.npmjs.org"
       - name: Install dependencies
         run: npm install --no-audit --no-fund
-      - name: Typecheck
-        run: npm run typecheck
       - name: Build
         run: npm run build
-      - name: Run tests
-        run: npm test
       - name: Publish package to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
