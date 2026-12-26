@@ -34,7 +34,7 @@
     "test": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js"
   },
   "dependencies": {
-    "@ring0/sdk": "^0.2.0"
+    "@ring0/sdk": "^0.11.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
