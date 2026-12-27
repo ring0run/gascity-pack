@@ -388,9 +388,14 @@ export class GasCityRing0Host {
 
     let bootstrapExec: ExecResponse | null = null;
     if (options.bootstrapCmd) {
-      bootstrapExec = await this.client.exec(sandbox.id, {
-        cmd: options.bootstrapCmd,
-      });
+      try {
+        bootstrapExec = await this.client.exec(sandbox.id, {
+          cmd: options.bootstrapCmd,
+        });
+      } catch (err: unknown) {
+        await this.client.destroySandbox(sandbox.id).catch(() => {});
+        throw err;
+      }
     }
 
     return this._createHandle(sandbox, {

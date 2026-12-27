@@ -13,6 +13,7 @@ import {
   DEFAULT_GASCITY_SUPERVISOR_PORT,
   WAKE_HINT_PATH,
 } from "../src/index.js";
+import { escapeTmuxArg } from "../src/runtime.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PACK_ROOT =
@@ -1058,5 +1059,77 @@ describe("ring0-gascity-pack", () => {
       false,
       "a sandbox whose create was in flight at SIGTERM must be destroyed, not leaked",
     );
+  });
+
+  it("13. bootCity destroys newly created microVM if bootstrapCmd exec throws", async () => {
+    const beforeCount = mock.sandboxes.size;
+    // Trigger an exec rejection by closing/failing commands on a custom mock client
+    const host = new GasCityRing0Host({ apiUrl: mock.baseUrl, apiKey: VALID_KEY });
+    let createdId: string | undefined;
+    const origCreate = host.client.createSandbox.bind(host.client);
+    const origExec = host.client.exec.bind(host.client);
+    (host.client as any).createSandbox = async (req: any) => {
+      const sbx = await origCreate(req);
+      createdId = sbx.id;
+      return sbx;
+    };
+    (host.client as any).exec = async () => {
+      throw new Error("simulated bootstrap timeout");
+    };
+    try {
+      await assert.rejects(
+        () => host.bootCity({ cityName: "Leak Test City", bootstrapCmd: "gc init" }),
+        /simulated bootstrap timeout/,
+      );
+      assert.ok(createdId, "expected sandbox to have been created before bootstrapCmd threw");
+      assert.equal(
+        mock.sandboxes.has(createdId),
+        false,
+        "bootCity must destroy the newly created sandbox when bootstrapCmd exec throws",
+      );
+      assert.equal(mock.sandboxes.size, beforeCount);
+    } finally {
+      (host.client as any).createSandbox = origCreate;
+      (host.client as any).exec = origExec;
+    }
+  });
+
+  it("14. nudge and send-keys escape trailing semicolons for tmux and terminate options with --", async () => {
+    // Unit-check tmux escaping helper directly
+    assert.equal(escapeTmuxArg("Run SELECT 1;"), "Run SELECT 1\\;");
+    assert.equal(escapeTmuxArg(";"), "\\;");
+    assert.equal(escapeTmuxArg("foo\\;"), "foo\\\\;");
+    assert.equal(escapeTmuxArg("foo;bar"), "foo;bar");
+
+    const env = { RING0_API_URL: mock.baseUrl, RING0_API_KEY: VALID_KEY, RING0_GC_PREFIX: "gc-" };
+    assert.equal(
+      (await runProvider(["start", "tmux-semi"], { env, stdin: JSON.stringify({ command: "sleep 300" }) })).code,
+      0,
+    );
+    try {
+      const nudgeRes = await runProvider(["nudge", "tmux-semi"], {
+        env,
+        stdin: "Run SELECT 1;\n",
+      });
+      assert.equal(nudgeRes.code, 0, nudgeRes.stderr);
+
+      const keysRes = await runProvider(["send-keys", "tmux-semi", "-l", "x;", "kill-server"], {
+        env,
+      });
+      assert.equal(keysRes.code, 0, keysRes.stderr);
+
+      const peeked = await runProvider(["peek", "tmux-semi", "50"], { env });
+      assert.equal(peeked.code, 0);
+      assert.ok(
+        peeked.stdout.includes("tmux send-keys -t main -l -- 'Run SELECT 1\\;'"),
+        `expected escaped trailing semicolon in nudge, got:\n${peeked.stdout}`,
+      );
+      assert.ok(
+        peeked.stdout.includes("tmux send-keys -t main -- '-l' 'x\\;' 'kill-server'"),
+        `expected -- option terminator and escaped trailing semicolon in send-keys, got:\n${peeked.stdout}`,
+      );
+    } finally {
+      await runProvider(["stop", "tmux-semi"], { env });
+    }
   });
 });

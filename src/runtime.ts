@@ -508,6 +508,16 @@ async function opPeek(
   return 0;
 }
 
+/**
+ * Escape a trailing semicolon for tmux command-argument parsing.
+ * Tmux splits commands on an argument ending in an unescaped ';', and strips a single
+ * preceding backslash when an argument ends in '\\;'. Inserting one '\\' before any
+ * trailing ';' therefore preserves both 'foo;' and 'foo\\;' verbatim.
+ */
+export function escapeTmuxArg(arg: string): string {
+  return arg.endsWith(";") ? `${arg.slice(0, -1)}\\;` : arg;
+}
+
 async function opNudge(
   client: Ring0Client,
   config: RuntimeConfig,
@@ -523,7 +533,7 @@ async function opNudge(
   const message = rawMessage.replace(/\r?\n$/, "");
   const cmd =
     message.length > 0
-      ? `tmux send-keys -t ${TMUX_SESSION} -l -- ${shellQuote(message)} && tmux send-keys -t ${TMUX_SESSION} Enter`
+      ? `tmux send-keys -t ${TMUX_SESSION} -l -- ${shellQuote(escapeTmuxArg(message))} && tmux send-keys -t ${TMUX_SESSION} Enter`
       : `tmux send-keys -t ${TMUX_SESSION} Enter`;
 
   const res = await execInSandbox(client, sandbox.id, cmd);
@@ -551,7 +561,7 @@ async function opSendKeys(
     return 0;
   }
 
-  const cmd = `tmux send-keys -t ${TMUX_SESSION} ${keys.map(shellQuote).join(" ")}`;
+  const cmd = `tmux send-keys -t ${TMUX_SESSION} -- ${keys.map((k) => shellQuote(escapeTmuxArg(k))).join(" ")}`;
   const res = await execInSandbox(client, sandbox.id, cmd);
   if (typeof res?.exit_code === "number" && res.exit_code !== 0) {
     if (res.stderr) {
